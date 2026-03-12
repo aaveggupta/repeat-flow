@@ -24,9 +24,21 @@ pub fn create_automation(
 
 #[tauri::command]
 pub fn update_automation(
-    automation: Automation,
+    id: String,
+    name: String,
+    description: Option<String>,
+    steps: Vec<WorkflowStep>,
+    variables: Vec<AutomationVariable>,
+    target_apps: Vec<String>,
     db: State<'_, Arc<Database>>,
 ) -> AppResult<Automation> {
+    let mut automation = db.get_automation(&id)?;
+    automation.name = name;
+    automation.description = description;
+    automation.steps = steps;
+    automation.variables = variables;
+    automation.target_apps = target_apps;
+    automation.updated_at = chrono::Utc::now();
     db.update_automation(&automation)?;
     Ok(automation)
 }

@@ -19,6 +19,8 @@ export function AutomationDetail() {
   const {
     currentAutomation: automation,
     runHistory,
+    isLoading,
+    error,
     loadAutomation,
     loadAutomationRuns,
     deleteAutomation,
@@ -33,14 +35,32 @@ export function AutomationDetail() {
 
   if (!automation) {
     return (
-      <div className="p-8 text-text-muted">Loading automation...</div>
+      <div className="p-8">
+        {error && !isLoading ? (
+          <div className="bg-danger/10 border border-danger/20 rounded-lg p-4">
+            <p className="text-sm text-danger">{error}</p>
+            <button
+              onClick={() => navigate("/automations")}
+              className="mt-3 text-sm text-text-secondary hover:text-text-primary underline"
+            >
+              Back to Automations
+            </button>
+          </div>
+        ) : (
+          <p className="text-text-muted">Loading automation...</p>
+        )}
+      </div>
     );
   }
 
   const handleDelete = async () => {
     if (window.confirm("Delete this automation? This cannot be undone.")) {
-      await deleteAutomation(automation.id);
-      navigate("/automations");
+      try {
+        await deleteAutomation(automation.id);
+        navigate("/automations");
+      } catch {
+        // Error is already set in the store; stay on page.
+      }
     }
   };
 

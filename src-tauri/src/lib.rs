@@ -1,3 +1,5 @@
+#![allow(unexpected_cfgs)]
+
 mod capture;
 mod commands;
 mod detection;
@@ -13,15 +15,47 @@ use capture::manager::CaptureManager;
 use replay::executor::ReplayExecutor;
 use storage::db::Database;
 
+/// Show a native macOS alert dialog for fatal errors that occur before
+/// the Tauri webview is available.  Falls back to stderr on other platforms
+/// or if the dialog itself fails.
+fn fatal_exit(message: &str) -> ! {
+    log::error!("{}", message);
+    eprintln!("Fatal: {}", message);
+
+    #[cfg(target_os = "macos")]
+    {
+        // osascript is available on every macOS install and avoids pulling
+        // in additional ObjC interop just for a one-shot dialog.
+        let escaped = message.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                &format!(
+                    "display dialog \"{}\" with title \"RepeatFlow\" \
+                     buttons {{\"OK\"}} default button 1 with icon stop",
+                    escaped,
+                ),
+            ])
+            .output();
+    }
+
+    std::process::exit(1);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::init();
 
-    let db = Arc::new(Database::new().expect("Failed to initialize database"));
+    let db = match Database::new() {
+        Ok(db) => Arc::new(db),
+        Err(e) => {
+            fatal_exit(&format!("Failed to initialize database: {}", e));
+        }
+    };
     let capture_manager = Arc::new(CaptureManager::new(db.clone()));
     let replay_executor = Arc::new(ReplayExecutor::new(db.clone()));
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(db)
         .manage(capture_manager)
@@ -31,6 +65,7 @@ pub fn run() {
             commands::system::check_permissions,
             commands::system::request_accessibility_permission,
             commands::system::request_screen_recording_permission,
+            commands::system::request_input_monitoring_permission,
             // Windows
             commands::window::list_running_apps,
             // Capture
@@ -55,6 +90,12 @@ pub fn run() {
             commands::replay::get_replay_state,
             commands::replay::is_replaying,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RepeatFlow");
+        .build(tauri::generate_context!());
+
+    match app {
+        Ok(app) => app.run(|_, _| {}),
+        Err(e) => {
+            fatal_exit(&format!("Failed to build application: {}", e));
+        }
+    }
 }

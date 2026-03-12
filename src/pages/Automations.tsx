@@ -7,7 +7,7 @@ import { useAutomationStore } from "@/store";
 
 export function Automations() {
   const navigate = useNavigate();
-  const { automations, isLoading, loadAutomations, deleteAutomation } =
+  const { automations, isLoading, error, loadAutomations, deleteAutomation, clearError } =
     useAutomationStore();
 
   useEffect(() => {
@@ -17,7 +17,11 @@ export function Automations() {
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (window.confirm("Delete this automation? This cannot be undone.")) {
-      await deleteAutomation(id);
+      try {
+        await deleteAutomation(id);
+      } catch {
+        // Error is already set in the store; stay on page.
+      }
     }
   };
 
@@ -43,6 +47,18 @@ export function Automations() {
           Create New
         </Button>
       </div>
+
+      {error && (
+        <div className="bg-danger/10 border border-danger/20 rounded-lg p-3 mb-6 flex items-center justify-between">
+          <p className="text-sm text-danger">{error}</p>
+          <button
+            onClick={clearError}
+            className="text-danger hover:opacity-70"
+          >
+            &times;
+          </button>
+        </div>
+      )}
 
       {automations.length === 0 ? (
         <EmptyState

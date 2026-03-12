@@ -17,12 +17,6 @@ pub enum AppError {
     #[error("Replay error: {0}")]
     Replay(String),
 
-    #[error("Detection error: {0}")]
-    Detection(String),
-
-    #[error("Permission denied: {0}")]
-    PermissionDenied(String),
-
     #[error("Not found: {0}")]
     NotFound(String),
 

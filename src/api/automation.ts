@@ -11,10 +11,15 @@ export async function createAutomation(params: {
   return invoke("create_automation", params);
 }
 
-export async function updateAutomation(
-  automation: Automation
-): Promise<Automation> {
-  return invoke("update_automation", { automation });
+export async function updateAutomation(params: {
+  id: string;
+  name: string;
+  description?: string;
+  steps: WorkflowStep[];
+  variables: AutomationVariable[];
+  targetApps: string[];
+}): Promise<Automation> {
+  return invoke("update_automation", params);
 }
 
 export async function getAutomation(id: string): Promise<Automation> {

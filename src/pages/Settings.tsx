@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Shield, CheckCircle, XCircle, ExternalLink } from "lucide-react";
 import { Button } from "@/components/common/Button";
 import type { PermissionStatus } from "@/types";
@@ -6,18 +6,37 @@ import {
   checkPermissions,
   requestAccessibilityPermission,
   requestScreenRecordingPermission,
+  requestInputMonitoringPermission,
 } from "@/api/system";
 
 export function Settings() {
   const [permissions, setPermissions] = useState<PermissionStatus | null>(null);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const refreshPermissions = () => {
+  const refreshPermissions = useCallback(() => {
     checkPermissions().then(setPermissions).catch(() => {});
-  };
+  }, []);
 
   useEffect(() => {
     refreshPermissions();
-  }, []);
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    };
+  }, [refreshPermissions]);
+
+  const requestAndRefresh = useCallback(
+    async (requestFn: () => Promise<void>) => {
+      try {
+        await requestFn();
+      } catch (e) {
+        console.error("Permission request failed:", e);
+      }
+      // Clear any pending timer before scheduling a new one.
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = setTimeout(refreshPermissions, 2000);
+    },
+    [refreshPermissions],
+  );
 
   const permissionItems = permissions
     ? [
@@ -26,30 +45,21 @@ export function Settings() {
           description:
             "Required to read UI elements and simulate clicks/typing during replay",
           granted: permissions.accessibility,
-          onRequest: () => {
-            requestAccessibilityPermission();
-            setTimeout(refreshPermissions, 2000);
-          },
+          onRequest: () => requestAndRefresh(requestAccessibilityPermission),
         },
         {
           name: "Screen Recording",
           description:
             "Required for visual element matching when accessibility data is unavailable",
           granted: permissions.screenRecording,
-          onRequest: () => {
-            requestScreenRecordingPermission();
-            setTimeout(refreshPermissions, 2000);
-          },
+          onRequest: () => requestAndRefresh(requestScreenRecordingPermission),
         },
         {
           name: "Input Monitoring",
           description:
             "Required to capture keyboard and mouse events during Watch Mode",
           granted: permissions.inputMonitoring,
-          onRequest: () => {
-            requestAccessibilityPermission();
-            setTimeout(refreshPermissions, 2000);
-          },
+          onRequest: () => requestAndRefresh(requestInputMonitoringPermission),
         },
       ]
     : [];

@@ -29,7 +29,7 @@ export const useAutomationStore = create<AutomationState>((set) => ({
     try {
       set({ isLoading: true });
       const automations = await automationApi.listAutomations();
-      set({ automations, isLoading: false });
+      set({ automations, isLoading: false, error: null });
     } catch (e) {
       set({ error: String(e), isLoading: false });
     }
@@ -39,9 +39,9 @@ export const useAutomationStore = create<AutomationState>((set) => ({
     try {
       set({ isLoading: true });
       const automation = await automationApi.getAutomation(id);
-      set({ currentAutomation: automation, isLoading: false });
+      set({ currentAutomation: automation, isLoading: false, error: null });
     } catch (e) {
-      set({ error: String(e), isLoading: false });
+      set({ currentAutomation: null, error: String(e), isLoading: false });
     }
   },
 
@@ -52,6 +52,7 @@ export const useAutomationStore = create<AutomationState>((set) => ({
       set((state) => ({
         automations: [automation, ...state.automations],
         isLoading: false,
+        error: null,
       }));
       return automation;
     } catch (e) {
@@ -65,9 +66,11 @@ export const useAutomationStore = create<AutomationState>((set) => ({
       await automationApi.deleteAutomation(id);
       set((state) => ({
         automations: state.automations.filter((a) => a.id !== id),
+        error: null,
       }));
     } catch (e) {
       set({ error: String(e) });
+      throw e;
     }
   },
 

@@ -6,6 +6,8 @@ interface ReplayStoreState {
   replayState: ReplayState | null;
   isReplaying: boolean;
   error: string | null;
+  pollFailures: number;
+  pollDegraded: boolean;
 
   startReplay: (
     automationId: string,
@@ -17,15 +19,17 @@ interface ReplayStoreState {
   clearError: () => void;
 }
 
-export const useReplayStore = create<ReplayStoreState>((set) => ({
+export const useReplayStore = create<ReplayStoreState>((set, get) => ({
   replayState: null,
   isReplaying: false,
   error: null,
+  pollFailures: 0,
+  pollDegraded: false,
 
   startReplay: async (automationId, variables) => {
     try {
       const state = await replayApi.startReplay(automationId, variables);
-      set({ replayState: state, isReplaying: true, error: null });
+      set({ replayState: state, isReplaying: true, error: null, pollFailures: 0, pollDegraded: false });
     } catch (e) {
       set({ error: String(e) });
     }
@@ -42,19 +46,52 @@ export const useReplayStore = create<ReplayStoreState>((set) => ({
   cancelReplay: async () => {
     try {
       await replayApi.cancelReplay();
-      set({ isReplaying: false });
+      const prev = get().replayState;
+      set({
+        isReplaying: false,
+        replayState: prev
+          ? { ...prev, status: "cancelled", pausedForApproval: false }
+          : null,
+      });
     } catch (e) {
       set({ error: String(e) });
     }
   },
 
   pollState: async () => {
-    try {
-      const state = await replayApi.getReplayState();
-      const isReplaying = await replayApi.isReplaying();
-      set({ replayState: state, isReplaying });
-    } catch {
-      // Silently fail polling
+    const [stateResult, runningResult] = await Promise.allSettled([
+      replayApi.getReplayState(),
+      replayApi.isReplaying(),
+    ]);
+
+    const updates: Partial<ReplayStoreState> = {};
+
+    if (stateResult.status === "fulfilled") {
+      updates.replayState = stateResult.value;
+    }
+    if (runningResult.status === "fulfilled") {
+      updates.isReplaying = runningResult.value;
+    }
+
+    const allSucceeded =
+      stateResult.status === "fulfilled" && runningResult.status === "fulfilled";
+    const allFailed =
+      stateResult.status === "rejected" && runningResult.status === "rejected";
+
+    if (allSucceeded) {
+      set({ ...updates, pollFailures: 0, pollDegraded: false });
+    } else if (allFailed) {
+      const failures = get().pollFailures + 1;
+      const degraded = failures >= 3;
+      if (degraded) {
+        console.warn("[replayStore] state polling degraded:", String(stateResult.reason));
+      }
+      set({ pollFailures: failures, pollDegraded: degraded });
+    } else {
+      // Partial success: apply what we got.  Increment at half rate so
+      // a persistently-failing endpoint eventually surfaces degradation.
+      const failures = get().pollFailures + 0.5;
+      set({ ...updates, pollFailures: failures, pollDegraded: failures >= 3 });
     }
   },
 

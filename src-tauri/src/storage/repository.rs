@@ -1,10 +1,37 @@
 use rusqlite::params;
 
 use crate::error::{AppError, AppResult};
-use crate::models::automation::{Automation, RunRecord, RunStatus};
+use crate::models::automation::{Automation, RunRecord};
 use crate::models::event::{CaptureSession, CapturedEvent};
 
 use super::db::Database;
+
+/// Parse an RFC 3339 timestamp from a DB column, returning a typed rusqlite error on failure.
+fn parse_timestamp(s: &str, col: usize) -> Result<chrono::DateTime<chrono::Utc>, rusqlite::Error> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                col,
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            )
+        })
+}
+
+/// Deserialize JSON from a DB column, returning a typed rusqlite error on failure.
+fn parse_json<T: serde::de::DeserializeOwned>(
+    s: &str,
+    col: usize,
+) -> Result<T, rusqlite::Error> {
+    serde_json::from_str(s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            col,
+            rusqlite::types::Type::Text,
+            Box::new(e),
+        )
+    })
+}
 
 impl Database {
     // === Capture Sessions ===
@@ -44,6 +71,12 @@ impl Database {
 
     pub fn save_event(&self, event: &CapturedEvent) -> AppResult<()> {
         self.with_conn(|conn| {
+            let target_json = event
+                .target
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+
             conn.execute(
                 "INSERT INTO captured_events (id, session_id, timestamp, event_type, target_json, value, window_title, app_name, coordinates_x, coordinates_y)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -52,7 +85,7 @@ impl Database {
                     event.session_id,
                     event.timestamp.to_rfc3339(),
                     serde_json::to_string(&event.event_type)?,
-                    event.target.as_ref().map(|t| serde_json::to_string(t).unwrap_or_default()),
+                    target_json,
                     event.value,
                     event.window_title,
                     event.app_name,
@@ -81,11 +114,9 @@ impl Database {
                 Ok(CapturedEvent {
                     id: row.get(0)?,
                     session_id: row.get(1)?,
-                    timestamp: chrono::DateTime::parse_from_rfc3339(&timestamp_str)
-                        .unwrap_or_default()
-                        .with_timezone(&chrono::Utc),
-                    event_type: serde_json::from_str(&event_type_str).unwrap_or(crate::models::event::EventType::MouseClick),
-                    target: target_json.and_then(|t| serde_json::from_str(&t).ok()),
+                    timestamp: parse_timestamp(&timestamp_str, 2)?,
+                    event_type: parse_json(&event_type_str, 3)?,
+                    target: target_json.map(|t| parse_json(&t, 4)).transpose()?,
                     value: row.get(5)?,
                     window_title: row.get(6)?,
                     app_name: row.get(7)?,
@@ -124,8 +155,8 @@ impl Database {
     pub fn update_automation(&self, automation: &Automation) -> AppResult<()> {
         self.with_conn(|conn| {
             conn.execute(
-                "UPDATE automations SET name = ?1, description = ?2, steps_json = ?3, variables_json = ?4, target_apps = ?5, updated_at = ?6, run_count = ?7, last_run_at = ?8
-                 WHERE id = ?9",
+                "UPDATE automations SET name = ?1, description = ?2, steps_json = ?3, variables_json = ?4, target_apps = ?5, updated_at = ?6
+                 WHERE id = ?7",
                 params![
                     automation.name,
                     automation.description,
@@ -133,10 +164,20 @@ impl Database {
                     serde_json::to_string(&automation.variables)?,
                     serde_json::to_string(&automation.target_apps)?,
                     automation.updated_at.to_rfc3339(),
-                    automation.run_count,
-                    automation.last_run_at.map(|t| t.to_rfc3339()),
                     automation.id,
                 ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn record_automation_run(&self, automation_id: &str) -> AppResult<()> {
+        self.with_conn(|conn| {
+            let now = chrono::Utc::now().to_rfc3339();
+            conn.execute(
+                "UPDATE automations SET run_count = run_count + 1, last_run_at = ?1, updated_at = ?1
+                 WHERE id = ?2",
+                params![now, automation_id],
             )?;
             Ok(())
         })
@@ -160,21 +201,13 @@ impl Database {
                         id: row.get(0)?,
                         name: row.get(1)?,
                         description: row.get(2)?,
-                        steps: serde_json::from_str(&steps_json).unwrap_or_default(),
-                        variables: serde_json::from_str(&variables_json).unwrap_or_default(),
-                        target_apps: serde_json::from_str(&target_apps_json).unwrap_or_default(),
-                        created_at: chrono::DateTime::parse_from_rfc3339(&created_str)
-                            .unwrap_or_default()
-                            .with_timezone(&chrono::Utc),
-                        updated_at: chrono::DateTime::parse_from_rfc3339(&updated_str)
-                            .unwrap_or_default()
-                            .with_timezone(&chrono::Utc),
+                        steps: parse_json(&steps_json, 3)?,
+                        variables: parse_json(&variables_json, 4)?,
+                        target_apps: parse_json(&target_apps_json, 5)?,
+                        created_at: parse_timestamp(&created_str, 6)?,
+                        updated_at: parse_timestamp(&updated_str, 7)?,
                         run_count: row.get(8)?,
-                        last_run_at: last_run_str.and_then(|s| {
-                            chrono::DateTime::parse_from_rfc3339(&s)
-                                .ok()
-                                .map(|d| d.with_timezone(&chrono::Utc))
-                        }),
+                        last_run_at: last_run_str.map(|s| parse_timestamp(&s, 9)).transpose()?,
                     })
                 },
             ).map_err(|e| match e {
@@ -203,21 +236,13 @@ impl Database {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     description: row.get(2)?,
-                    steps: serde_json::from_str(&steps_json).unwrap_or_default(),
-                    variables: serde_json::from_str(&variables_json).unwrap_or_default(),
-                    target_apps: serde_json::from_str(&target_apps_json).unwrap_or_default(),
-                    created_at: chrono::DateTime::parse_from_rfc3339(&created_str)
-                        .unwrap_or_default()
-                        .with_timezone(&chrono::Utc),
-                    updated_at: chrono::DateTime::parse_from_rfc3339(&updated_str)
-                        .unwrap_or_default()
-                        .with_timezone(&chrono::Utc),
+                    steps: parse_json(&steps_json, 3)?,
+                    variables: parse_json(&variables_json, 4)?,
+                    target_apps: parse_json(&target_apps_json, 5)?,
+                    created_at: parse_timestamp(&created_str, 6)?,
+                    updated_at: parse_timestamp(&updated_str, 7)?,
                     run_count: row.get(8)?,
-                    last_run_at: last_run_str.and_then(|s| {
-                        chrono::DateTime::parse_from_rfc3339(&s)
-                            .ok()
-                            .map(|d| d.with_timezone(&chrono::Utc))
-                    }),
+                    last_run_at: last_run_str.map(|s| parse_timestamp(&s, 9)).transpose()?,
                 })
             })?.collect::<Result<Vec<_>, _>>()?;
 
@@ -227,11 +252,13 @@ impl Database {
 
     pub fn delete_automation(&self, id: &str) -> AppResult<()> {
         self.with_conn(|conn| {
-            conn.execute("DELETE FROM run_records WHERE automation_id = ?1", params![id])?;
-            let rows = conn.execute("DELETE FROM automations WHERE id = ?1", params![id])?;
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM run_records WHERE automation_id = ?1", params![id])?;
+            let rows = tx.execute("DELETE FROM automations WHERE id = ?1", params![id])?;
             if rows == 0 {
                 return Err(AppError::NotFound(format!("Automation {} not found", id)));
             }
+            tx.commit()?;
             Ok(())
         })
     }
@@ -293,18 +320,12 @@ impl Database {
                     id: row.get(0)?,
                     automation_id: row.get(1)?,
                     automation_name: row.get(2)?,
-                    started_at: chrono::DateTime::parse_from_rfc3339(&started_str)
-                        .unwrap_or_default()
-                        .with_timezone(&chrono::Utc),
-                    completed_at: completed_str.and_then(|s| {
-                        chrono::DateTime::parse_from_rfc3339(&s)
-                            .ok()
-                            .map(|d| d.with_timezone(&chrono::Utc))
-                    }),
-                    status: serde_json::from_str(&status_str).unwrap_or(RunStatus::Failed),
+                    started_at: parse_timestamp(&started_str, 3)?,
+                    completed_at: completed_str.map(|s| parse_timestamp(&s, 4)).transpose()?,
+                    status: parse_json(&status_str, 5)?,
                     failed_step: row.get(6)?,
                     error_message: row.get(7)?,
-                    variables_used: serde_json::from_str(&variables_str).unwrap_or_default(),
+                    variables_used: parse_json(&variables_str, 8)?,
                 })
             })?.collect::<Result<Vec<_>, _>>()?;
 
@@ -329,22 +350,327 @@ impl Database {
                     id: row.get(0)?,
                     automation_id: row.get(1)?,
                     automation_name: row.get(2)?,
-                    started_at: chrono::DateTime::parse_from_rfc3339(&started_str)
-                        .unwrap_or_default()
-                        .with_timezone(&chrono::Utc),
-                    completed_at: completed_str.and_then(|s| {
-                        chrono::DateTime::parse_from_rfc3339(&s)
-                            .ok()
-                            .map(|d| d.with_timezone(&chrono::Utc))
-                    }),
-                    status: serde_json::from_str(&status_str).unwrap_or(RunStatus::Failed),
+                    started_at: parse_timestamp(&started_str, 3)?,
+                    completed_at: completed_str.map(|s| parse_timestamp(&s, 4)).transpose()?,
+                    status: parse_json(&status_str, 5)?,
                     failed_step: row.get(6)?,
                     error_message: row.get(7)?,
-                    variables_used: serde_json::from_str(&variables_str).unwrap_or_default(),
+                    variables_used: parse_json(&variables_str, 8)?,
                 })
             })?.collect::<Result<Vec<_>, _>>()?;
 
             Ok(runs)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::automation::{Automation, RunRecord, RunStatus};
+    use crate::models::event::{
+        CaptureSession, CapturedEvent, Coordinates, EventTarget, EventType, SessionStatus,
+    };
+    use crate::models::step::{StepAction, WorkflowStep};
+
+    fn test_db() -> Database {
+        Database::new_in_memory().expect("in-memory DB")
+    }
+
+    fn sample_session() -> CaptureSession {
+        CaptureSession::new(vec!["Safari".into(), "Finder".into()])
+    }
+
+    fn sample_event(session_id: &str) -> CapturedEvent {
+        let mut event = CapturedEvent::new(
+            session_id,
+            EventType::MouseClick,
+            "Main Window".into(),
+            "Safari".into(),
+        );
+        event.coordinates = Some(Coordinates { x: 100.0, y: 200.0 });
+        event.value = Some("test-value".into());
+        event.target = Some(EventTarget {
+            role: Some("AXButton".into()),
+            title: Some("OK".into()),
+            label: None,
+            identifier: Some("btn-ok".into()),
+            hierarchy: vec!["AXButton".into()],
+        });
+        event
+    }
+
+    fn sample_automation() -> Automation {
+        Automation::new(
+            "Test Automation".into(),
+            vec![WorkflowStep {
+                index: 0,
+                action: StepAction::Click { x: 10.0, y: 20.0 },
+                description: "Click button".into(),
+                target_app: "Safari".into(),
+                target_element: None,
+                is_critical: true,
+                is_variable: false,
+                variable_name: None,
+            }],
+            vec!["Safari".into()],
+        )
+    }
+
+    // === Session round-trip ===
+
+    #[test]
+    fn session_save_and_update() {
+        let db = test_db();
+        let mut session = sample_session();
+        db.save_session(&session).unwrap();
+
+        session.status = SessionStatus::Completed;
+        session.event_count = 42;
+        session.ended_at = Some(chrono::Utc::now());
+        db.update_session(&session).unwrap();
+    }
+
+    // === Event round-trip ===
+
+    #[test]
+    fn event_save_and_read_roundtrip() {
+        let db = test_db();
+        let session = sample_session();
+        db.save_session(&session).unwrap();
+
+        let event = sample_event(&session.id);
+        db.save_event(&event).unwrap();
+
+        let events = db.get_session_events(&session.id).unwrap();
+        assert_eq!(events.len(), 1);
+        let loaded = &events[0];
+        assert_eq!(loaded.id, event.id);
+        assert_eq!(loaded.event_type, EventType::MouseClick);
+        assert_eq!(loaded.app_name, "Safari");
+        assert_eq!(loaded.window_title, "Main Window");
+        assert_eq!(loaded.value.as_deref(), Some("test-value"));
+        assert!(loaded.coordinates.is_some());
+        let coords = loaded.coordinates.as_ref().unwrap();
+        assert!((coords.x - 100.0).abs() < f64::EPSILON);
+        assert!((coords.y - 200.0).abs() < f64::EPSILON);
+
+        let target = loaded.target.as_ref().unwrap();
+        assert_eq!(target.role.as_deref(), Some("AXButton"));
+        assert_eq!(target.title.as_deref(), Some("OK"));
+        assert_eq!(target.identifier.as_deref(), Some("btn-ok"));
+    }
+
+    #[test]
+    fn event_without_optional_fields_roundtrips() {
+        let db = test_db();
+        let session = sample_session();
+        db.save_session(&session).unwrap();
+
+        let event = CapturedEvent::new(
+            &session.id,
+            EventType::Scroll,
+            "Window".into(),
+            "Finder".into(),
+        );
+        db.save_event(&event).unwrap();
+
+        let events = db.get_session_events(&session.id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].target.is_none());
+        assert!(events[0].coordinates.is_none());
+        assert!(events[0].value.is_none());
+    }
+
+    // === Automation round-trip ===
+
+    #[test]
+    fn automation_save_and_get_roundtrip() {
+        let db = test_db();
+        let automation = sample_automation();
+        db.save_automation(&automation).unwrap();
+
+        let loaded = db.get_automation(&automation.id).unwrap();
+        assert_eq!(loaded.name, "Test Automation");
+        assert_eq!(loaded.steps.len(), 1);
+        assert_eq!(loaded.steps[0].action, StepAction::Click { x: 10.0, y: 20.0 });
+        assert_eq!(loaded.target_apps, vec!["Safari"]);
+        assert_eq!(loaded.run_count, 0);
+        assert!(loaded.last_run_at.is_none());
+    }
+
+    #[test]
+    fn automation_list_returns_all() {
+        let db = test_db();
+        let a1 = sample_automation();
+        let a2 = Automation::new("Second".into(), vec![], vec![]);
+        db.save_automation(&a1).unwrap();
+        db.save_automation(&a2).unwrap();
+
+        let list = db.list_automations().unwrap();
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn get_automation_not_found() {
+        let db = test_db();
+        let result = db.get_automation("nonexistent");
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)));
+    }
+
+    #[test]
+    fn delete_automation_removes_it() {
+        let db = test_db();
+        let automation = sample_automation();
+        db.save_automation(&automation).unwrap();
+        db.delete_automation(&automation.id).unwrap();
+
+        let result = db.get_automation(&automation.id);
+        assert!(matches!(result, Err(AppError::NotFound(_))));
+    }
+
+    #[test]
+    fn delete_automation_not_found() {
+        let db = test_db();
+        let result = db.delete_automation("nonexistent");
+        assert!(matches!(result, Err(AppError::NotFound(_))));
+    }
+
+    // === record_automation_run ===
+
+    #[test]
+    fn record_automation_run_increments_count() {
+        let db = test_db();
+        let automation = sample_automation();
+        db.save_automation(&automation).unwrap();
+
+        db.record_automation_run(&automation.id).unwrap();
+        let loaded = db.get_automation(&automation.id).unwrap();
+        assert_eq!(loaded.run_count, 1);
+        assert!(loaded.last_run_at.is_some());
+
+        db.record_automation_run(&automation.id).unwrap();
+        let loaded = db.get_automation(&automation.id).unwrap();
+        assert_eq!(loaded.run_count, 2);
+    }
+
+    // === Run record round-trip ===
+
+    #[test]
+    fn run_record_save_and_list_roundtrip() {
+        let db = test_db();
+        let automation = sample_automation();
+        db.save_automation(&automation).unwrap();
+
+        let mut run = RunRecord::new(&automation.id, &automation.name);
+        run.complete();
+        db.save_run(&run).unwrap();
+
+        let runs = db.list_runs(10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, RunStatus::Success);
+        assert!(runs[0].completed_at.is_some());
+    }
+
+    #[test]
+    fn run_record_cancel_persists_correctly() {
+        let db = test_db();
+        let automation = sample_automation();
+        db.save_automation(&automation).unwrap();
+
+        let mut run = RunRecord::new(&automation.id, &automation.name);
+        db.save_run(&run).unwrap();
+
+        run.cancel(2);
+        db.update_run(&run).unwrap();
+
+        let runs = db.get_automation_runs(&automation.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, RunStatus::Cancelled);
+        assert_eq!(runs[0].failed_step, Some(2));
+        assert!(runs[0].error_message.is_none());
+    }
+
+    // === Decode error propagation ===
+
+    #[test]
+    fn malformed_event_type_raises_error() {
+        let db = test_db();
+        let session = sample_session();
+        db.save_session(&session).unwrap();
+
+        // Insert a row with invalid event_type JSON directly
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO captured_events (id, session_id, timestamp, event_type, window_title, app_name)
+                 VALUES ('e1', ?1, '2024-01-01T00:00:00Z', 'NOT_VALID_JSON', 'w', 'a')",
+                rusqlite::params![session.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let result = db.get_session_events(&session.id);
+        assert!(result.is_err(), "malformed event_type should propagate error");
+    }
+
+    #[test]
+    fn malformed_timestamp_raises_error() {
+        let db = test_db();
+        let session = sample_session();
+        db.save_session(&session).unwrap();
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO captured_events (id, session_id, timestamp, event_type, window_title, app_name)
+                 VALUES ('e2', ?1, 'not-a-date', '\"mouseClick\"', 'w', 'a')",
+                rusqlite::params![session.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let result = db.get_session_events(&session.id);
+        assert!(result.is_err(), "malformed timestamp should propagate error");
+    }
+
+    #[test]
+    fn malformed_automation_steps_raises_error() {
+        let db = test_db();
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO automations (id, name, steps_json, variables_json, target_apps, created_at, updated_at)
+                 VALUES ('a1', 'bad', '{INVALID}', '[]', '[]', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let result = db.get_automation("a1");
+        assert!(result.is_err(), "malformed steps_json should propagate error");
+    }
+
+    #[test]
+    fn malformed_run_status_raises_error() {
+        let db = test_db();
+        let automation = sample_automation();
+        db.save_automation(&automation).unwrap();
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO run_records (id, automation_id, automation_name, started_at, status, variables_used)
+                 VALUES ('r1', ?1, 'test', '2024-01-01T00:00:00Z', 'BOGUS_STATUS', '{}')",
+                rusqlite::params![automation.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let result = db.list_runs(10);
+        assert!(result.is_err(), "malformed run status should propagate error");
     }
 }

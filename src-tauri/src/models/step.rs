@@ -57,21 +57,3 @@ pub struct ElementSelector {
     pub fallback_coordinates: Option<(f64, f64)>,
 }
 
-impl StepAction {
-    pub fn display_name(&self) -> &str {
-        match self {
-            StepAction::Click { .. } => "Click",
-            StepAction::DoubleClick { .. } => "Double-click",
-            StepAction::RightClick { .. } => "Right-click",
-            StepAction::Type { .. } => "Type",
-            StepAction::KeyCombo { .. } => "Key combo",
-            StepAction::Scroll { .. } => "Scroll",
-            StepAction::FocusWindow { .. } => "Switch to window",
-            StepAction::Wait { .. } => "Wait",
-        }
-    }
-
-    pub fn is_critical(&self) -> bool {
-        false
-    }
-}

@@ -75,16 +75,20 @@ impl PatternAnalyzer {
 
         let is_repetitive = avg_similarity >= SIMILARITY_THRESHOLD && sequences.len() >= MIN_REPETITIONS;
 
-        let suggested_steps = if is_repetitive {
-            self.generate_steps(&sequences[0])
+        let (suggested_steps, variable_indices) = if is_repetitive {
+            let (steps, event_to_step) = self.generate_steps_with_mapping(&sequences[0]);
+            let raw_indices = find_variable_positions(&normalized);
+            // Remap from event-space to step-space, dropping indices
+            // for events that were filtered out during step generation.
+            let remapped: Vec<usize> = raw_indices
+                .iter()
+                .filter_map(|&event_idx| {
+                    event_to_step.get(event_idx).copied().flatten()
+                })
+                .collect();
+            (steps, remapped)
         } else {
-            Vec::new()
-        };
-
-        let variable_indices = if is_repetitive {
-            find_variable_positions(&normalized)
-        } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         Ok(DetectionResult {
@@ -125,11 +129,24 @@ impl PatternAnalyzer {
         runs
     }
 
-    fn generate_steps(&self, events: &[&CapturedEvent]) -> Vec<WorkflowStep> {
-        events
+    /// Returns (steps, event_to_step_map) where event_to_step_map[i] is
+    /// Some(step_index) if event i produced a step, or None if filtered out.
+    fn generate_steps_with_mapping(
+        &self,
+        events: &[&CapturedEvent],
+    ) -> (Vec<WorkflowStep>, Vec<Option<usize>>) {
+        let mut event_to_step: Vec<Option<usize>> = vec![None; events.len()];
+        let mut step_index = 0usize;
+
+        let steps = events
             .iter()
             .enumerate()
-            .map(|(i, event)| {
+            .filter_map(|(event_idx, event)| {
+                // Only generate steps for event types that the replay
+                // executor can actually execute.  KeyCombo, Scroll,
+                // FocusWindow, and other unimplemented types are
+                // filtered out so automations contain only actionable
+                // steps.
                 let action = match &event.event_type {
                     crate::models::event::EventType::MouseClick => {
                         let (x, y) = event
@@ -155,27 +172,33 @@ impl PatternAnalyzer {
                             .unwrap_or((0.0, 0.0));
                         StepAction::RightClick { x, y }
                     }
-                    crate::models::event::EventType::KeyPress => StepAction::Type {
-                        text: event.value.clone().unwrap_or_default(),
-                    },
-                    crate::models::event::EventType::KeyCombo => StepAction::KeyCombo {
-                        keys: event
-                            .value
-                            .as_ref()
-                            .map(|v| vec![v.clone()])
-                            .unwrap_or_default(),
-                    },
+                    crate::models::event::EventType::KeyPress => {
+                        // Value is either a direct character (from
+                        // CGEventKeyboardGetUnicodeString) or legacy
+                        // "keycode:N" format.
+                        let text = event.value.as_deref()
+                            .and_then(|v| {
+                                if let Some(code) = parse_keycode(v) {
+                                    // Legacy keycode — only produce a Type
+                                    // step for printable characters.  Non-
+                                    // printable keys (Return, arrows, etc.)
+                                    // would be typed literally otherwise.
+                                    keycode_to_char(code).map(|c| c.to_string())
+                                } else {
+                                    // Direct character from capture.
+                                    Some(v.to_string())
+                                }
+                            });
+                        // Skip non-printable keycodes entirely — they
+                        // cannot be meaningfully replayed as Type steps.
+                        text.map(|t| StepAction::Type { text: t })?
+                    }
                     crate::models::event::EventType::TextInput => StepAction::Type {
                         text: event.value.clone().unwrap_or_default(),
                     },
-                    crate::models::event::EventType::Scroll => StepAction::Scroll {
-                        dx: 0.0,
-                        dy: 0.0,
-                    },
-                    crate::models::event::EventType::WindowFocus => StepAction::FocusWindow {
-                        window_title: event.window_title.clone(),
-                    },
-                    _ => StepAction::Wait { milliseconds: 100 },
+                    // Skip event types that the replay executor cannot
+                    // handle yet (KeyCombo, Scroll, FocusWindow, etc.).
+                    _ => return None,
                 };
 
                 let description = format_step_description(event);
@@ -191,8 +214,12 @@ impl PatternAnalyzer {
 
                 let is_critical = is_critical_action(event);
 
-                WorkflowStep {
-                    index: i,
+                let idx = step_index;
+                step_index += 1;
+                event_to_step[event_idx] = Some(idx);
+
+                Some(WorkflowStep {
+                    index: idx,
                     action,
                     description,
                     target_app: event.app_name.clone(),
@@ -200,9 +227,11 @@ impl PatternAnalyzer {
                     is_critical,
                     is_variable: false,
                     variable_name: None,
-                }
+                })
             })
-            .collect()
+            .collect();
+
+        (steps, event_to_step)
     }
 }
 
@@ -243,6 +272,31 @@ fn format_step_description(event: &CapturedEvent) -> String {
         }
         _ => format!("Action in {}", event.app_name),
     }
+}
+
+/// Convert a macOS virtual keycode to its character (US QWERTY layout).
+fn keycode_to_char(keycode: i64) -> Option<char> {
+    match keycode {
+        0 => Some('a'),  1 => Some('s'),  2 => Some('d'),  3 => Some('f'),
+        4 => Some('h'),  5 => Some('g'),  6 => Some('z'),  7 => Some('x'),
+        8 => Some('c'),  9 => Some('v'), 11 => Some('b'), 12 => Some('q'),
+       13 => Some('w'), 14 => Some('e'), 15 => Some('r'), 16 => Some('y'),
+       17 => Some('t'), 18 => Some('1'), 19 => Some('2'), 20 => Some('3'),
+       21 => Some('4'), 22 => Some('6'), 23 => Some('5'), 24 => Some('='),
+       25 => Some('9'), 26 => Some('7'), 27 => Some('-'), 28 => Some('8'),
+       29 => Some('0'), 30 => Some(']'), 31 => Some('o'), 32 => Some('u'),
+       33 => Some('['), 34 => Some('i'), 35 => Some('p'), 37 => Some('l'),
+       38 => Some('j'), 39 => Some('\''), 40 => Some('k'), 41 => Some(';'),
+       42 => Some('\\'), 43 => Some(','), 44 => Some('/'), 45 => Some('n'),
+       46 => Some('m'), 47 => Some('.'), 49 => Some(' '), 50 => Some('`'),
+        _ => None,
+    }
+}
+
+/// Parse a "keycode:N" string and return the keycode number.
+fn parse_keycode(value: &str) -> Option<i64> {
+    value.strip_prefix("keycode:")
+        .and_then(|s| s.parse().ok())
 }
 
 fn is_critical_action(event: &CapturedEvent) -> bool {

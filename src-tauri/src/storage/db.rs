@@ -45,6 +45,20 @@ impl Database {
         f(&conn)
     }
 
+    #[cfg(test)]
+    pub fn new_in_memory() -> AppResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;",
+        )?;
+        migrations::run_migrations(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
     fn db_path() -> AppResult<PathBuf> {
         let data_dir = dirs::data_local_dir()
             .ok_or_else(|| AppError::Internal("Cannot find local data directory".into()))?;

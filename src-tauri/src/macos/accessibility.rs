@@ -2,6 +2,7 @@ use crate::error::AppResult;
 use crate::models::event::EventTarget;
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub fn get_focused_element(pid: i32) -> AppResult<Option<EventTarget>> {
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
@@ -155,6 +156,16 @@ fn get_ax_attribute(element: *mut std::ffi::c_void, attribute: &str) -> Option<S
         return None;
     }
 
-    let cf_str: CFString = unsafe { CFString::wrap_under_create_rule(value as *const _) };
-    Some(cf_str.to_string())
+    unsafe {
+        extern "C" {
+            fn CFGetTypeID(cf: *const c_void) -> usize;
+        }
+        if CFGetTypeID(value as *const _) != CFString::type_id() {
+            // Not a CFString — release the object we own (create rule) and return None.
+            core_foundation::base::CFRelease(value as *const c_void);
+            return None;
+        }
+        let cf_str: CFString = CFString::wrap_under_create_rule(value as *const _);
+        Some(cf_str.to_string())
+    }
 }

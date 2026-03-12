@@ -15,3 +15,8 @@ pub fn request_accessibility_permission() {
 pub fn request_screen_recording_permission() {
     permissions::request_screen_recording();
 }
+
+#[tauri::command]
+pub fn request_input_monitoring_permission() {
+    permissions::request_input_monitoring();
+}

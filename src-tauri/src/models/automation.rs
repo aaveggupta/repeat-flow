@@ -47,17 +47,6 @@ pub struct AutomationVariable {
     pub step_indices: Vec<usize>,
 }
 
-impl AutomationVariable {
-    pub fn new(name: String) -> Self {
-        Self {
-            id: Uuid::new_v4().to_string(),
-            name,
-            description: None,
-            default_value: None,
-            step_indices: Vec::new(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,6 +88,12 @@ impl RunRecord {
         self.error_message = Some(error);
         self.completed_at = Some(Utc::now());
     }
+
+    pub fn cancel(&mut self, step: usize) {
+        self.status = RunStatus::Cancelled;
+        self.failed_step = Some(step);
+        self.completed_at = Some(Utc::now());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -109,4 +104,63 @@ pub enum RunStatus {
     Success,
     Failed,
     Cancelled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_record_new_has_running_status() {
+        let run = RunRecord::new("auto-1", "Test Automation");
+        assert_eq!(run.status, RunStatus::Running);
+        assert!(run.completed_at.is_none());
+        assert!(run.failed_step.is_none());
+        assert!(run.error_message.is_none());
+    }
+
+    #[test]
+    fn run_record_complete_sets_success() {
+        let mut run = RunRecord::new("auto-1", "Test");
+        run.complete();
+        assert_eq!(run.status, RunStatus::Success);
+        assert!(run.completed_at.is_some());
+        assert!(run.failed_step.is_none());
+        assert!(run.error_message.is_none());
+    }
+
+    #[test]
+    fn run_record_fail_sets_failed_with_details() {
+        let mut run = RunRecord::new("auto-1", "Test");
+        run.fail(3, "click target not found".into());
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(run.failed_step, Some(3));
+        assert_eq!(run.error_message.as_deref(), Some("click target not found"));
+        assert!(run.completed_at.is_some());
+    }
+
+    #[test]
+    fn run_record_cancel_sets_cancelled_without_error_message() {
+        let mut run = RunRecord::new("auto-1", "Test");
+        run.cancel(2);
+        assert_eq!(run.status, RunStatus::Cancelled);
+        assert_eq!(run.failed_step, Some(2));
+        assert!(run.error_message.is_none());
+        assert!(run.completed_at.is_some());
+    }
+
+    #[test]
+    fn run_status_serde_roundtrip() {
+        for status in [
+            RunStatus::Running,
+            RunStatus::Paused,
+            RunStatus::Success,
+            RunStatus::Failed,
+            RunStatus::Cancelled,
+        ] {
+            let json = serde_json::to_string(&status).unwrap();
+            let decoded: RunStatus = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, status);
+        }
+    }
 }

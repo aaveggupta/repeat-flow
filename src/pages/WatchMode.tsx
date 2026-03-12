@@ -1,8 +1,17 @@
-import { useEffect, useRef } from "react";
-import { Eye, EyeOff, RefreshCw, Search } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  Eye,
+  EyeOff,
+  RefreshCw,
+  Search,
+  Loader2,
+  AlertTriangle,
+  Sparkles,
+} from "lucide-react";
 import { Button } from "@/components/common/Button";
 import { StatusIndicator } from "@/components/common/StatusIndicator";
 import { EmptyState } from "@/components/common/EmptyState";
+import { SaveAutomationModal } from "@/components/watch/SaveAutomationModal";
 import { useCaptureStore } from "@/store";
 import { clsx } from "clsx";
 
@@ -13,18 +22,23 @@ export function WatchMode() {
     recentEvents,
     runningApps,
     selectedApps,
+    detectionResult,
     isLoading,
     error,
+    pollDegraded,
     loadRunningApps,
     toggleAppSelection,
     startCapture,
     stopCapture,
     pollEvents,
     analyzeSession,
+    resetSession,
     clearError,
   } = useCaptureStore();
 
-  const pollRef = useRef<ReturnType<typeof setInterval>>(null);
+  const pollRef = useRef<ReturnType<typeof setTimeout>>(null);
+  const [showSaveModal, setShowSaveModal] = useState(false);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
 
   useEffect(() => {
     loadRunningApps();
@@ -32,18 +46,44 @@ export function WatchMode() {
 
   useEffect(() => {
     if (isCapturing) {
-      pollRef.current = setInterval(pollEvents, 1000);
+      let cancelled = false;
+      const poll = async () => {
+        if (cancelled) return;
+        await pollEvents();
+        if (!cancelled) {
+          pollRef.current = setTimeout(poll, 1000);
+        }
+      };
+      pollRef.current = setTimeout(poll, 1000);
       return () => {
-        if (pollRef.current) clearInterval(pollRef.current);
+        cancelled = true;
+        if (pollRef.current) clearTimeout(pollRef.current);
       };
     }
   }, [isCapturing, pollEvents]);
 
-  const handleStop = async () => {
-    await stopCapture();
-    if (currentSession?.id) {
-      await analyzeSession(currentSession.id);
+  // Open save modal when repetition is detected
+  useEffect(() => {
+    if (detectionResult?.isRepetitive) {
+      setShowSaveModal(true);
     }
+  }, [detectionResult]);
+
+  const handleStop = async () => {
+    const sessionId = currentSession?.id;
+    const stopped = await stopCapture();
+    if (stopped && sessionId) {
+      setIsAnalyzing(true);
+      await analyzeSession(sessionId);
+      // Always clear — if analysis failed, detectionResult won't change
+      // and the useEffect won't fire, leaving isAnalyzing stuck.
+      setIsAnalyzing(false);
+    }
+  };
+
+  const handleTryAgain = () => {
+    resetSession();
+    setIsAnalyzing(false);
   };
 
   return (
@@ -55,29 +95,106 @@ export function WatchMode() {
             Select apps to observe and start recording your workflow
           </p>
         </div>
-        {isCapturing ? (
-          <Button variant="danger" onClick={handleStop} isLoading={isLoading}>
-            <EyeOff className="w-4 h-4" />
-            Stop Watching
-          </Button>
-        ) : (
-          <Button
-            onClick={startCapture}
-            disabled={selectedApps.length === 0}
-            isLoading={isLoading}
-          >
-            <Eye className="w-4 h-4" />
-            Start Watching
-          </Button>
-        )}
+        <div className="flex items-center gap-3">
+          {/* Show "Review Results" button if modal was dismissed */}
+          {detectionResult?.isRepetitive && !showSaveModal && !isCapturing && (
+            <Button
+              variant="secondary"
+              onClick={() => setShowSaveModal(true)}
+            >
+              <Sparkles className="w-4 h-4" />
+              Review Pattern
+            </Button>
+          )}
+
+          {isCapturing ? (
+            <Button
+              variant="danger"
+              onClick={handleStop}
+              isLoading={isLoading}
+            >
+              <EyeOff className="w-4 h-4" />
+              Stop Watching
+            </Button>
+          ) : (
+            <Button
+              onClick={startCapture}
+              disabled={selectedApps.length === 0 || isAnalyzing}
+              isLoading={isLoading}
+            >
+              <Eye className="w-4 h-4" />
+              Start Watching
+            </Button>
+          )}
+        </div>
       </div>
+
+      {pollDegraded && isCapturing && (
+        <div className="bg-warning/10 border border-warning/20 rounded-lg p-3 mb-6 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-warning shrink-0" />
+          <p className="text-sm text-warning">
+            Event polling is experiencing issues. Live events may be delayed.
+          </p>
+        </div>
+      )}
+
+      {isCapturing && currentSession && currentSession.droppedEvents > 0 && (
+        <div className="bg-warning/10 border border-warning/20 rounded-lg p-3 mb-6 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-warning shrink-0" />
+          <p className="text-sm text-warning">
+            {currentSession.droppedEvents} event{currentSession.droppedEvents !== 1 && "s"} dropped due to high event volume. Some actions may not be recorded.
+          </p>
+        </div>
+      )}
 
       {error && (
         <div className="bg-danger/10 border border-danger/20 rounded-lg p-3 mb-6 flex items-center justify-between">
           <p className="text-sm text-danger">{error}</p>
-          <button onClick={clearError} className="text-danger hover:opacity-70">
+          <button
+            onClick={clearError}
+            className="text-danger hover:opacity-70"
+          >
             &times;
           </button>
+        </div>
+      )}
+
+      {/* Analyzing indicator */}
+      {isAnalyzing && (
+        <div className="bg-accent/10 border border-accent/20 rounded-xl p-5 mb-6 flex items-center gap-4">
+          <Loader2 className="w-5 h-5 text-accent animate-spin" />
+          <div>
+            <p className="text-sm font-medium text-accent">
+              Analyzing your workflow...
+            </p>
+            <p className="text-xs text-text-muted mt-0.5">
+              Looking for repeated patterns in the captured events
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* No repetition detected banner */}
+      {detectionResult && !detectionResult.isRepetitive && !isAnalyzing && (
+        <div className="bg-warning/10 border border-warning/20 rounded-xl p-5 mb-6 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-warning shrink-0 mt-0.5" />
+          <div className="flex-1">
+            <p className="text-sm font-medium text-warning">
+              No repetition pattern detected
+            </p>
+            <p className="text-xs text-text-secondary mt-1">
+              Try performing the same workflow 2-3 times with consistent steps.
+              Make sure to repeat the exact same sequence of clicks and typing.
+            </p>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="mt-3"
+              onClick={handleTryAgain}
+            >
+              Try Again
+            </Button>
+          </div>
         </div>
       )}
 
@@ -119,7 +236,8 @@ export function WatchMode() {
                 >
                   <span className="truncate">{app.name}</span>
                   <span className="text-xs text-text-muted shrink-0 ml-2">
-                    {app.windows.length} window{app.windows.length !== 1 && "s"}
+                    {app.windows.length} window
+                    {app.windows.length !== 1 && "s"}
                   </span>
                 </button>
               ))}
@@ -128,7 +246,8 @@ export function WatchMode() {
 
           {selectedApps.length > 0 && !isCapturing && (
             <p className="text-xs text-text-muted mt-3">
-              {selectedApps.length} app{selectedApps.length !== 1 && "s"} selected
+              {selectedApps.length} app
+              {selectedApps.length !== 1 && "s"} selected
             </p>
           )}
         </div>
@@ -146,6 +265,11 @@ export function WatchMode() {
                 <p className="text-sm font-medium text-success">Recording</p>
                 <p className="text-xs text-text-muted">
                   {currentSession.eventCount} events captured
+                  {currentSession.droppedEvents > 0 && (
+                    <span className="text-warning ml-1">
+                      ({currentSession.droppedEvents} dropped)
+                    </span>
+                  )}
                 </p>
               </div>
             </div>
@@ -186,6 +310,16 @@ export function WatchMode() {
           </div>
         </div>
       </div>
+
+      {/* Save Automation Modal */}
+      {detectionResult && detectionResult.isRepetitive && (
+        <SaveAutomationModal
+          isOpen={showSaveModal}
+          onClose={() => setShowSaveModal(false)}
+          detectionResult={detectionResult}
+          targetApps={selectedApps}
+        />
+      )}
     </div>
   );
 }

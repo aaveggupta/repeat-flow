@@ -12,3 +12,7 @@ export async function requestAccessibilityPermission(): Promise<void> {
 export async function requestScreenRecordingPermission(): Promise<void> {
   return invoke("request_screen_recording_permission");
 }
+
+export async function requestInputMonitoringPermission(): Promise<void> {
+  return invoke("request_input_monitoring_permission");
+}

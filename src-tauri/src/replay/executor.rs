@@ -51,13 +51,23 @@ impl ReplayExecutor {
         automation: &Automation,
         variables: HashMap<String, String>,
     ) -> AppResult<ReplayState> {
-        if self.is_running.load(Ordering::SeqCst) {
+        // Atomically claim the running slot to prevent concurrent replays.
+        if self.is_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(AppError::Replay("A replay is already running".into()));
         }
 
         let mut run = RunRecord::new(&automation.id, &automation.name);
-        run.variables_used = serde_json::to_value(&variables)?;
-        self.db.save_run(&run)?;
+        run.variables_used = match serde_json::to_value(&variables) {
+            Ok(v) => v,
+            Err(e) => {
+                self.is_running.store(false, Ordering::SeqCst);
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = self.db.save_run(&run) {
+            self.is_running.store(false, Ordering::SeqCst);
+            return Err(e.into());
+        }
 
         let state = ReplayState {
             run_id: run.id.clone(),
@@ -70,14 +80,14 @@ impl ReplayExecutor {
 
         {
             let mut s = self.state.lock().map_err(|e| {
+                self.is_running.store(false, Ordering::SeqCst);
                 AppError::Internal(format!("Lock error: {}", e))
             })?;
             *s = Some(state.clone());
         }
 
-        self.is_running.store(true, Ordering::SeqCst);
-
         let steps = automation.steps.clone();
+        let automation_id = automation.id.clone();
         let db = self.db.clone();
         let is_running = self.is_running.clone();
         let replay_state = self.state.clone();
@@ -89,8 +99,10 @@ impl ReplayExecutor {
 
             for (i, step) in steps.iter().enumerate() {
                 if !is_running.load(Ordering::SeqCst) {
-                    current_run.fail(i, "Replay cancelled".into());
-                    let _ = db.update_run(&current_run);
+                    current_run.cancel(i);
+                    if let Err(e) = db.update_run(&current_run) {
+                        log::error!("Failed to persist run cancellation: {}", e);
+                    }
                     return;
                 }
 
@@ -115,8 +127,10 @@ impl ReplayExecutor {
                     // Wait for approval or cancellation
                     loop {
                         if !is_running.load(Ordering::SeqCst) {
-                            current_run.fail(i, "Replay cancelled".into());
-                            let _ = db.update_run(&current_run);
+                            current_run.cancel(i);
+                            if let Err(e) = db.update_run(&current_run) {
+                                log::error!("Failed to persist run cancellation: {}", e);
+                            }
                             return;
                         }
                         if approval.load(Ordering::SeqCst) {
@@ -132,11 +146,24 @@ impl ReplayExecutor {
                     }
                 }
 
+                // Re-check cancellation right before executing (covers the
+                // window between the top-of-loop check / approval wait and
+                // the actual side-effecting step).
+                if !is_running.load(Ordering::SeqCst) {
+                    current_run.cancel(i);
+                    if let Err(e) = db.update_run(&current_run) {
+                        log::error!("Failed to persist run cancellation: {}", e);
+                    }
+                    return;
+                }
+
                 // Execute the step
-                if let Err(e) = execute_step(step, &variables) {
+                if let Err(e) = execute_step(step, &variables, &is_running) {
                     log::error!("Step {} failed: {}", i, e);
                     current_run.fail(i, e.to_string());
-                    let _ = db.update_run(&current_run);
+                    if let Err(e) = db.update_run(&current_run) {
+                        log::error!("Failed to persist run failure: {}", e);
+                    }
 
                     if let Ok(mut s) = replay_state.lock() {
                         if let Some(ref mut state) = *s {
@@ -148,13 +175,38 @@ impl ReplayExecutor {
                     return;
                 }
 
-                // Small delay between steps for stability
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                // Small delay between steps for stability (interruptible)
+                if interruptible_sleep(&is_running, 200) {
+                    current_run.cancel(i);
+                    if let Err(e) = db.update_run(&current_run) {
+                        log::error!("Failed to persist run cancellation: {}", e);
+                    }
+                    return;
+                }
             }
 
-            // Completed successfully
+            // Atomically claim the completion transition.  If
+            // cancel_replay() already flipped is_running to false,
+            // compare_exchange fails and we treat it as cancelled —
+            // closing the TOCTOU window between a plain load-check
+            // and the completion write.
+            if is_running.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                let last = steps.len().saturating_sub(1);
+                current_run.cancel(last);
+                if let Err(e) = db.update_run(&current_run) {
+                    log::error!("Failed to persist run cancellation: {}", e);
+                }
+                return;
+            }
+
+            // Completed successfully — is_running is now false.
             current_run.complete();
-            let _ = db.update_run(&current_run);
+            if let Err(e) = db.update_run(&current_run) {
+                log::error!("Failed to persist run completion: {}", e);
+            }
+            if let Err(e) = db.record_automation_run(&automation_id) {
+                log::error!("Failed to update automation run metrics: {}", e);
+            }
 
             if let Ok(mut s) = replay_state.lock() {
                 if let Some(ref mut state) = *s {
@@ -163,7 +215,6 @@ impl ReplayExecutor {
                 }
             }
 
-            is_running.store(false, Ordering::SeqCst);
             log::info!("Replay completed: {}", run_id);
         });
 
@@ -177,6 +228,24 @@ impl ReplayExecutor {
 
     pub fn cancel_replay(&self) -> AppResult<()> {
         self.is_running.store(false, Ordering::SeqCst);
+
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(ref mut state) = *s {
+                // Only transition to Cancelled from non-terminal states.
+                // Completed / Failed / Cancelled are final and must not
+                // be overwritten.
+                match state.status {
+                    ReplayStatus::Running
+                    | ReplayStatus::Paused
+                    | ReplayStatus::WaitingApproval => {
+                        state.status = ReplayStatus::Cancelled;
+                    }
+                    _ => {}
+                }
+                state.paused_for_approval = false;
+            }
+        }
+
         Ok(())
     }
 
@@ -192,7 +261,26 @@ impl ReplayExecutor {
     }
 }
 
-fn execute_step(step: &WorkflowStep, variables: &HashMap<String, String>) -> AppResult<()> {
+/// Sleep in small increments, returning `true` if cancelled.
+fn interruptible_sleep(is_running: &AtomicBool, total_ms: u64) -> bool {
+    let chunk = 50u64;
+    let mut remaining = total_ms;
+    while remaining > 0 {
+        let sleep_ms = remaining.min(chunk);
+        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        remaining -= sleep_ms;
+        if !is_running.load(Ordering::SeqCst) {
+            return true;
+        }
+    }
+    false
+}
+
+fn execute_step(
+    step: &WorkflowStep,
+    variables: &HashMap<String, String>,
+    is_running: &AtomicBool,
+) -> AppResult<()> {
     match &step.action {
         StepAction::Click { x, y } => {
             simulate_click(*x, *y)?;
@@ -215,20 +303,25 @@ fn execute_step(step: &WorkflowStep, variables: &HashMap<String, String>) -> App
             } else {
                 text.clone()
             };
-            simulate_typing(&actual_text)?;
+            simulate_typing(&actual_text, is_running)?;
         }
         StepAction::KeyCombo { keys } => {
-            simulate_key_combo(keys)?;
+            return Err(AppError::Replay(format!(
+                "KeyCombo replay is not yet implemented: {:?}", keys
+            )));
         }
         StepAction::FocusWindow { window_title } => {
-            log::info!("Focus window: {}", window_title);
-            // Window focusing via AppleScript
+            return Err(AppError::Replay(format!(
+                "FocusWindow replay is not yet implemented: {}", window_title
+            )));
         }
         StepAction::Scroll { dx, dy } => {
-            log::info!("Scroll: dx={}, dy={}", dx, dy);
+            return Err(AppError::Replay(format!(
+                "Scroll replay is not yet implemented: dx={}, dy={}", dx, dy
+            )));
         }
         StepAction::Wait { milliseconds } => {
-            std::thread::sleep(std::time::Duration::from_millis(*milliseconds));
+            interruptible_sleep(is_running, *milliseconds);
         }
     }
     Ok(())
@@ -311,7 +404,7 @@ fn simulate_right_click(_x: f64, _y: f64) -> AppResult<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn simulate_typing(text: &str) -> AppResult<()> {
+fn simulate_typing(text: &str, is_running: &AtomicBool) -> AppResult<()> {
     use core_graphics::event::CGEvent;
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
@@ -319,11 +412,20 @@ fn simulate_typing(text: &str) -> AppResult<()> {
         .map_err(|_| AppError::Replay("Failed to create event source".into()))?;
 
     for ch in text.chars() {
+        // Allow cancellation between characters so long texts are
+        // interruptible.
+        if !is_running.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+
         let event = CGEvent::new_keyboard_event(source.clone(), 0, true)
             .map_err(|_| AppError::Replay("Failed to create keyboard event".into()))?;
 
-        let buf = [ch as u16];
-        event.set_string_from_utf16_unchecked(&buf);
+        // Encode properly as UTF-16, handling surrogate pairs for non-BMP
+        // characters (e.g. emoji) instead of truncating via `as u16`.
+        let mut buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut buf);
+        event.set_string_from_utf16_unchecked(encoded);
         event.post(core_graphics::event::CGEventTapLocation::HID);
 
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -333,11 +435,7 @@ fn simulate_typing(text: &str) -> AppResult<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn simulate_typing(_text: &str) -> AppResult<()> {
+fn simulate_typing(_text: &str, _is_running: &AtomicBool) -> AppResult<()> {
     Err(AppError::Replay("Typing simulation not supported on this platform".into()))
 }
 
-fn simulate_key_combo(_keys: &[String]) -> AppResult<()> {
-    log::info!("Key combo simulation: {:?}", _keys);
-    Ok(())
-}

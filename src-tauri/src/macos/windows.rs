@@ -2,6 +2,12 @@ use crate::error::AppResult;
 use crate::models::window::{AppWindow, RunningApp, WindowBounds};
 
 #[cfg(target_os = "macos")]
+extern "C" {
+    fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+}
+
+#[cfg(target_os = "macos")]
 pub fn list_running_apps() -> AppResult<Vec<RunningApp>> {
     use core_foundation::array::CFArray;
     use core_foundation::base::TCFType;
@@ -14,13 +20,23 @@ pub fn list_running_apps() -> AppResult<Vec<RunningApp>> {
         CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)
     };
 
+    if window_list_info.is_null() {
+        return Ok(Vec::new());
+    }
+
     let windows: CFArray = unsafe { CFArray::wrap_under_get_rule(window_list_info) };
     let mut apps_map: std::collections::HashMap<i32, RunningApp> = std::collections::HashMap::new();
 
     for i in 0..windows.len() {
         let dict: CFDictionary = unsafe {
-            let ptr = windows.get(i).expect("window info at index");
-            CFDictionary::wrap_under_get_rule(std::mem::transmute(ptr))
+            let Some(ptr) = windows.get(i) else {
+                continue;
+            };
+            let raw = *ptr as *const std::ffi::c_void;
+            if CFGetTypeID(raw) != CFDictionaryGetTypeID() {
+                continue;
+            }
+            CFDictionary::wrap_under_get_rule(raw as *const _)
         };
 
         let owner_name = get_string_value(&dict, "kCGWindowOwnerName").unwrap_or_default();
@@ -75,9 +91,13 @@ fn get_string_value(dict: &core_foundation::dictionary::CFDictionary, key: &str)
 
     let cf_key = CFString::new(key);
     dict.find(cf_key.as_concrete_TypeRef() as *const _)
-        .map(|val| {
-            let cf_str: CFString = unsafe { CFString::wrap_under_get_rule(*val as *const _) };
-            cf_str.to_string()
+        .and_then(|val| unsafe {
+            let raw = *val as *const std::ffi::c_void;
+            if CFGetTypeID(raw) != CFString::type_id() {
+                return None;
+            }
+            let cf_str: CFString = CFString::wrap_under_get_rule(raw as *const _);
+            Some(cf_str.to_string())
         })
 }
 
@@ -89,8 +109,12 @@ fn get_i32_value(dict: &core_foundation::dictionary::CFDictionary, key: &str) ->
 
     let cf_key = CFString::new(key);
     dict.find(cf_key.as_concrete_TypeRef() as *const _)
-        .and_then(|val| {
-            let cf_num: CFNumber = unsafe { CFNumber::wrap_under_get_rule(*val as *const _) };
+        .and_then(|val| unsafe {
+            let raw = *val as *const std::ffi::c_void;
+            if CFGetTypeID(raw) != CFNumber::type_id() {
+                return None;
+            }
+            let cf_num: CFNumber = CFNumber::wrap_under_get_rule(raw as *const _);
             cf_num.to_i32()
         })
 }
@@ -113,8 +137,18 @@ fn get_window_bounds(dict: &core_foundation::dictionary::CFDictionary) -> Window
 
     let bounds_key = CFString::new("kCGWindowBounds");
     if let Some(bounds_val) = dict.find(bounds_key.as_concrete_TypeRef() as *const _) {
-        let bounds_dict: CFDictionary =
-            unsafe { CFDictionary::wrap_under_get_rule(*bounds_val as *const _) };
+        let bounds_dict: CFDictionary = unsafe {
+            let raw = *bounds_val as *const std::ffi::c_void;
+            if CFGetTypeID(raw) != CFDictionaryGetTypeID() {
+                return WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                };
+            }
+            CFDictionary::wrap_under_get_rule(raw as *const _)
+        };
 
         let x = get_f64_from_dict(&bounds_dict, "X").unwrap_or(0.0);
         let y = get_f64_from_dict(&bounds_dict, "Y").unwrap_or(0.0);
@@ -143,8 +177,12 @@ fn get_f64_from_dict(
 
     let cf_key = CFString::new(key);
     dict.find(cf_key.as_concrete_TypeRef() as *const _)
-        .and_then(|val| {
-            let cf_num: CFNumber = unsafe { CFNumber::wrap_under_get_rule(*val as *const _) };
+        .and_then(|val| unsafe {
+            let raw = *val as *const std::ffi::c_void;
+            if CFGetTypeID(raw) != CFNumber::type_id() {
+                return None;
+            }
+            let cf_num: CFNumber = CFNumber::wrap_under_get_rule(raw as *const _);
             cf_num.to_f64()
         })
 }

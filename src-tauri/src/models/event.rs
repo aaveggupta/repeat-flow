@@ -78,6 +78,10 @@ pub struct CaptureSession {
     pub watched_apps: Vec<String>,
     pub event_count: usize,
     pub status: SessionStatus,
+    /// Number of events dropped due to backpressure.  Not persisted to
+    /// DB — only meaningful in the in-memory session sent via IPC.
+    #[serde(default)]
+    pub dropped_events: usize,
 }
 
 impl CaptureSession {
@@ -89,6 +93,7 @@ impl CaptureSession {
             watched_apps,
             event_count: 0,
             status: SessionStatus::Active,
+            dropped_events: 0,
         }
     }
 }

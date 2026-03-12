@@ -67,16 +67,18 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 pub fn run_migrations(conn: &Connection) -> AppResult<()> {
-    let current_version = get_current_version(conn);
+    let current_version = get_current_version(conn)?;
 
     for (i, migration) in MIGRATIONS.iter().enumerate() {
         let version = (i + 1) as i64;
         if version > current_version {
-            conn.execute_batch(migration)?;
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(migration)?;
+            tx.execute(
                 "UPDATE schema_version SET version = ?1",
                 rusqlite::params![version],
             )?;
+            tx.commit()?;
             log::info!("Applied migration {}", version);
         }
     }
@@ -84,9 +86,17 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     Ok(())
 }
 
-fn get_current_version(conn: &Connection) -> i64 {
-    conn.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
-        row.get(0)
-    })
-    .unwrap_or(0)
+fn get_current_version(conn: &Connection) -> AppResult<i64> {
+    // Ensure the table exists so we never have to match on error strings.
+    // This is a no-op after the first migration has run.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)",
+    )?;
+
+    // COALESCE handles the empty-table case (fresh install) in SQL.
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |row| row.get(0),
+    )?)
 }

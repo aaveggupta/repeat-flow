@@ -36,9 +36,17 @@ fn check_screen_recording() -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
 fn check_input_monitoring() -> bool {
-    // Input monitoring on macOS is tied to accessibility permissions
-    check_accessibility()
+    extern "C" {
+        fn CGPreflightListenEventAccess() -> bool;
+    }
+    unsafe { CGPreflightListenEventAccess() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn check_input_monitoring() -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -73,5 +81,23 @@ pub fn request_screen_recording() {
     #[cfg(target_os = "macos")]
     {
         ScreenCaptureAccess::default().request();
+    }
+}
+
+pub fn request_input_monitoring() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn CGRequestListenEventAccess() -> bool;
+        }
+        // This triggers the system prompt on first call.  On subsequent
+        // calls it returns the cached result; if denied, open Settings
+        // so the user can toggle the switch manually.
+        let granted = unsafe { CGRequestListenEventAccess() };
+        if !granted {
+            let _ = std::process::Command::new("open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+                .spawn();
+        }
     }
 }

@@ -44,4 +44,5 @@ export interface CaptureSession {
   watchedApps: string[];
   eventCount: number;
   status: SessionStatus;
+  droppedEvents: number;
 }

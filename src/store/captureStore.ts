@@ -13,14 +13,17 @@ interface CaptureState {
   detectionResult: DetectionResult | null;
   error: string | null;
   isLoading: boolean;
+  pollFailures: number;
+  pollDegraded: boolean;
 
   loadRunningApps: () => Promise<void>;
   toggleAppSelection: (appName: string) => void;
   setSelectedApps: (apps: string[]) => void;
   startCapture: () => Promise<void>;
-  stopCapture: () => Promise<void>;
+  stopCapture: () => Promise<boolean>;
   pollEvents: () => Promise<void>;
   analyzeSession: (sessionId: string) => Promise<void>;
+  resetSession: () => void;
   clearError: () => void;
 }
 
@@ -33,6 +36,8 @@ export const useCaptureStore = create<CaptureState>((set, get) => ({
   detectionResult: null,
   error: null,
   isLoading: false,
+  pollFailures: 0,
+  pollDegraded: false,
 
   loadRunningApps: async () => {
     try {
@@ -67,6 +72,8 @@ export const useCaptureStore = create<CaptureState>((set, get) => ({
         recentEvents: [],
         detectionResult: null,
         isLoading: false,
+        pollFailures: 0,
+        pollDegraded: false,
       });
     } catch (e) {
       set({ error: String(e), isLoading: false });
@@ -77,22 +84,59 @@ export const useCaptureStore = create<CaptureState>((set, get) => ({
     try {
       set({ isLoading: true });
       const session = await captureApi.stopCapture();
+      const stopped = session !== null;
       set({
-        isCapturing: false,
-        currentSession: session,
+        isCapturing: stopped ? false : get().isCapturing,
+        currentSession: session ?? get().currentSession,
         isLoading: false,
       });
+      return stopped;
     } catch (e) {
       set({ error: String(e), isLoading: false });
+      return false;
     }
   },
 
   pollEvents: async () => {
-    try {
-      const events = await captureApi.getRecentEvents(50);
-      set({ recentEvents: events });
-    } catch {
-      // Silently fail polling
+    const [eventsResult, sessionResult] = await Promise.allSettled([
+      captureApi.getRecentEvents(50),
+      captureApi.getCaptureStatus(),
+    ]);
+
+    const updates: Partial<CaptureState> = {};
+
+    if (eventsResult.status === "fulfilled") {
+      updates.recentEvents = eventsResult.value;
+    }
+    if (sessionResult.status === "fulfilled") {
+      updates.currentSession = sessionResult.value;
+      // If backend reports no active session, stop local polling state too.
+      if (sessionResult.value === null) {
+        updates.isCapturing = false;
+      }
+    }
+
+    const allSucceeded =
+      eventsResult.status === "fulfilled" && sessionResult.status === "fulfilled";
+    const allFailed =
+      eventsResult.status === "rejected" && sessionResult.status === "rejected";
+
+    if (allSucceeded) {
+      set({ ...updates, pollFailures: 0, pollDegraded: false });
+    } else if (allFailed) {
+      const failures = get().pollFailures + 1;
+      const degraded = failures >= 3;
+      if (degraded) {
+        console.warn("[captureStore] event polling degraded:", String(eventsResult.reason));
+      }
+      set({ pollFailures: failures, pollDegraded: degraded });
+    } else {
+      // Partial success: apply what we got.  Increment failures so a
+      // persistently-failing endpoint eventually surfaces degradation,
+      // but at half the rate of total failure (threshold is 3, so a
+      // permanent single-endpoint outage triggers after ~6 polls).
+      const failures = get().pollFailures + 0.5;
+      set({ ...updates, pollFailures: failures, pollDegraded: failures >= 3 });
     }
   },
 
@@ -105,6 +149,14 @@ export const useCaptureStore = create<CaptureState>((set, get) => ({
       set({ error: String(e), isLoading: false });
     }
   },
+
+  resetSession: () =>
+    set({
+      currentSession: null,
+      recentEvents: [],
+      detectionResult: null,
+      error: null,
+    }),
 
   clearError: () => set({ error: null }),
 }));

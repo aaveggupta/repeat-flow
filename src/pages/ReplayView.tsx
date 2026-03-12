@@ -16,8 +16,12 @@ import { clsx } from "clsx";
 export function ReplayView() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { currentAutomation: automation, loadAutomation } =
-    useAutomationStore();
+  const {
+    currentAutomation: automation,
+    loadAutomation,
+    isLoading: automationLoading,
+    error: automationError,
+  } = useAutomationStore();
   const {
     replayState,
     isReplaying,
@@ -26,10 +30,11 @@ export function ReplayView() {
     approveStep,
     cancelReplay,
     pollState,
+    pollDegraded,
   } = useReplayStore();
 
   const [variables, setVariables] = useState<Record<string, string>>({});
-  const pollRef = useRef<ReturnType<typeof setInterval>>(null);
+  const pollRef = useRef<ReturnType<typeof setTimeout>>(null);
 
   useEffect(() => {
     if (id) {
@@ -49,15 +54,40 @@ export function ReplayView() {
 
   useEffect(() => {
     if (isReplaying) {
-      pollRef.current = setInterval(pollState, 500);
+      let cancelled = false;
+      const poll = async () => {
+        if (cancelled) return;
+        await pollState();
+        if (!cancelled) {
+          pollRef.current = setTimeout(poll, 500);
+        }
+      };
+      pollRef.current = setTimeout(poll, 500);
       return () => {
-        if (pollRef.current) clearInterval(pollRef.current);
+        cancelled = true;
+        if (pollRef.current) clearTimeout(pollRef.current);
       };
     }
   }, [isReplaying, pollState]);
 
   if (!automation) {
-    return <div className="p-8 text-text-muted">Loading...</div>;
+    return (
+      <div className="p-8">
+        {automationError && !automationLoading ? (
+          <div className="bg-danger/10 border border-danger/20 rounded-lg p-4">
+            <p className="text-sm text-danger">{automationError}</p>
+            <button
+              onClick={() => navigate("/automations")}
+              className="mt-3 text-sm text-text-secondary hover:text-text-primary underline"
+            >
+              Back to Automations
+            </button>
+          </div>
+        ) : (
+          <p className="text-text-muted">Loading...</p>
+        )}
+      </div>
+    );
   }
 
   const handleStart = () => {
@@ -82,6 +112,15 @@ export function ReplayView() {
           ? "Replay in progress..."
           : "Configure variables and start replay"}
       </p>
+
+      {pollDegraded && isReplaying && (
+        <div className="bg-warning/10 border border-warning/20 rounded-lg p-3 mb-6 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-warning shrink-0" />
+          <p className="text-sm text-warning">
+            State polling is experiencing issues. Step progress may be delayed.
+          </p>
+        </div>
+      )}
 
       {error && (
         <div className="bg-danger/10 border border-danger/20 rounded-lg p-3 mb-6">
